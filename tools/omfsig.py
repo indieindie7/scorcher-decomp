@@ -15,6 +15,31 @@ def idx(d, p):
     b = d[p]
     return (b, p + 1) if b < 0x80 else (((b & 0x7f) << 8) | d[p + 1], p + 2)
 
+def segdef_fields(r, p, big):
+    """SEGDEF size + name/class index. Watcom 10 EMU387.LIB writes 16-bit SEGDEFs (0x98) with 32-bit sizes: take the width that consumes the record exactly."""
+    for w in ((4, 2) if big else (2, 4)):
+        if p + w > len(r): continue
+        size = struct.unpack_from("<I" if w == 4 else "<H", r, p)[0]
+        sn, q = idx(r, p + w); cn, q = idx(r, q); _, q = idx(r, q)
+        if q == len(r): return size, sn, cn
+    size = struct.unpack_from("<I" if big else "<H", r, p)[0]
+    sn, q = idx(r, p + (4 if big else 2)); cn, q = idx(r, q)
+    return size, sn, cn
+
+def pubdef_names(r, p, big):
+    """PUBDEF name/offset list. Watcom 10 EMU387.LIB writes some 16-bit PUBDEFs (0x90) with 32-bit offsets: take the width that consumes the record exactly."""
+    out = []
+    for w in ((4, 2) if big else (2, 4)):
+        q = p; out = []
+        try:
+            while q < len(r):
+                n = r[q]; name = r[q + 1:q + 1 + n].decode("latin1"); q += 1 + n
+                off = struct.unpack_from("<I" if w == 4 else "<H", r, q)[0]; q += w
+                _, q = idx(r, q); out.append((off, name))
+        except (struct.error, IndexError): continue
+        if q == len(r): break
+    return out
+
 def parse_module(d, pos, end):
     """One OMF module. Returns (name, segments, extdefs): segment = dict(name, cls, data, mask, pubs[(off,name)],
     fixups[(off, size, selfrel, tkind, tindex)]) ; extdefs = [None, name1, name2, ...] (1-based index)."""
@@ -44,17 +69,13 @@ def parse_module(d, pos, end):
         elif t in (0x98, 0x99):
             p = 0; acbp = r[p]; p += 1
             if (acbp >> 5) == 0: p += 3
-            size = struct.unpack_from("<I" if big else "<H", r, p)[0]; p += 4 if big else 2
-            sn, p = idx(r, p); cn, p = idx(r, p)
+            size, sn, cn = segdef_fields(r, p, big)
             segs.append(dict(name=lnames[sn], cls=lnames[cn], data=bytearray(size), mask=bytearray(size), pubs=[], fixups=[]))
         elif t in (0x90, 0x91, 0xB6, 0xB7):
             p = 0; g, p = idx(r, p); s, p = idx(r, p)
             if s == 0: p += 2
-            while p < len(r):
-                n = r[p]; name = r[p + 1:p + 1 + n].decode("latin1"); p += 1 + n
-                off = struct.unpack_from("<I" if big else "<H", r, p)[0]; p += 4 if big else 2
-                _, p = idx(r, p)
-                if s < len(segs) and segs[s]: segs[s]["pubs"].append((off, name))
+            out = pubdef_names(r, p, big)
+            if s < len(segs) and segs[s]: segs[s]["pubs"].extend(out)
         elif t in (0xA0, 0xA1):
             p = 0; s, p = idx(r, p); off = struct.unpack_from("<I" if big else "<H", r, p)[0]; p += 4 if big else 2
             data = r[p:]
